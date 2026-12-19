@@ -1,0 +1,804 @@
+/*
+ * KeyCat 桌面宠物 —— C 语言 Win32 程序（单文件，无第三方依赖）
+ *
+ * 功能：
+ *   - 透明、无边框、始终置顶的小猫常驻桌面
+ *   - 全局监听键盘：每按一个键，小猫左右爪轮流敲一下，并弹出按下的字母/数字
+ *   - 眼睛瞳孔跟着鼠标光标转，会定时眨眼
+ *   - 左键按住可拖动小猫
+ *   - 右键菜单：小号/中号/大号、始终置顶、回到屏幕中央、退出
+ *   - 右下角托盘图标：右键菜单，双击把小猫拉回屏幕中央
+ *
+ * 编译（MinGW gcc，无控制台窗口）：
+ *   gcc -std=c11 -O2 -Wall -Wextra -mwindows keycat.c -o keycat.exe -luser32 -lgdi32 -lshell32
+ *
+ * 许可：MIT License
+ */
+#define _WIN32_WINNT 0x0601
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <shellapi.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define GRID_W 34          /* 窗口方格总宽：左侧 2 格留白 + 24 格小猫 + 右侧气泡区 */
+#define GRID_H 23
+#define ART_W 24
+#define ART_H 23
+#define ART_OX 2           /* 小猫像素画在方格中的起始列 */
+
+#define WM_TRAY (WM_APP + 1)
+#define WM_KEY_HOOK (WM_APP + 2)
+
+#define IDM_SMALL 101
+#define IDM_MEDIUM 102
+#define IDM_BIG 103
+#define IDM_TOPMOST 104
+#define IDM_CENTER 105
+#define IDM_EXIT 106
+
+#define KEY_COLOR RGB(1, 2, 3)   /* 透明色键，画面里不会用到这个颜色 */
+
+/* 24x23 像素小猫：. 透明  o 描边  b 橘毛  l 肚皮  w 眼白  k 瞳孔  p 粉鼻  c 腮红  e 耳内 */
+static const char *cat_art[ART_H] = {
+    "......oo........oo......",
+    ".....oeeo......oeeo.....",
+    "....obbbbo....obbbbo....",
+    "....obbbbbbbbbbbbbbo....",
+    "....obbbbbbbbbbbbbbo....",
+    "....obwwwbbbbbbwwwbo....",
+    "....obwkwbbbbbbwkwbo....",
+    "....obwwwbbbbbbwwwbo....",
+    "....obbbbbbbbbbbbbbo....",
+    "....obbbccbppbccbbbo....",
+    "....obbbbwwoowwbbbbo....",
+    "....obbbbbbbbbbbbbbo....",
+    ".....obbbbbbbbbbbbo.....",
+    "....obbbbbbbbbbbbbbo....",
+    "...obbbbbbbbbbbbbbbbo...",
+    "..obbbbbbbbbbbbbbbbbbo..",
+    "..obbbbbbbbbbbbbbbbbbo..",
+    "..obbbbbbllllllbbbbbbo..",
+    "..obbbbbbllllllbbbbbbo..",
+    "..obbbbbbllllllbbbbbbo..",
+    "...obbbbbllllllbbbbbo...",
+    "...obbbbbbbbbbbbbbbbo...",
+    "....oooooooooooooooo...."
+};
+
+/* 4x4 爪子小图：抬起时往上偏移 2 格 */
+static const char *paw_art[4] = {
+    ".oo.",
+    "ollo",
+    "oppo",
+    ".oo."
+};
+
+static HWND g_hwnd;
+static HHOOK g_kb_hook;
+static HICON g_tray_icon;
+static HFONT g_font;
+static HDC g_memdc;
+static HBITMAP g_membmp;
+static HGDIOBJ g_mem_old;
+static int g_mem_w, g_mem_h;
+static int g_cell = 8;            /* 每个方格的像素边长：6 小 / 8 中 / 10 大 */
+static int g_topmost = 1;
+static int g_dragging = 0;
+static RECT g_drag_rect;
+static POINT g_drag_cursor;
+static int g_paw_side = 0;        /* 0 左爪，1 右爪 */
+static ULONGLONG g_paw_until = 0;
+static char g_key_char = 0;
+static ULONGLONG g_key_until = 0;
+static ULONGLONG g_blink_until = 0;
+static ULONGLONG g_next_blink = 0;
+static UINT g_taskbar_created = 0;
+static int g_tray_added = 0;
+
+/* 一帧画面的全部可变状态，用来判断是否需要重绘（省 CPU） */
+typedef struct {
+    int look_x, look_y;
+    int blink;
+    int paw_left_up, paw_right_up;
+    int bubble_on;
+    char bubble_ch;
+} VisualState;
+
+static VisualState g_last_state;
+
+static COLORREF color_of(char ch)
+{
+    switch (ch)
+    {
+    case 'o': return RGB(74, 48, 32);
+    case 'b': return RGB(242, 166, 90);
+    case 'l': return RGB(255, 230, 194);
+    case 'w': return RGB(255, 255, 255);
+    case 'k': return RGB(32, 28, 26);
+    case 'p': return RGB(245, 130, 150);
+    case 'c': return RGB(255, 170, 160);
+    case 'e': return RGB(250, 190, 170);
+    default: return KEY_COLOR;
+    }
+}
+
+/* 源码是 UTF-8，Win32 的宽字符接口需要 UTF-16，这里做一次转换避免中文乱码 */
+static void to_wide(const char *utf8, wchar_t *out, int cap)
+{
+    int n, len, need;
+    if (cap <= 0) return;
+    out[0] = 0;
+    if (utf8 == NULL || utf8[0] == '\0' || cap == 1) return;
+    len = (int)strlen(utf8);
+    need = MultiByteToWideChar(CP_UTF8, 0, utf8, len, NULL, 0);
+    if (need <= 0) return;
+    if (need > cap - 1)
+    {
+        /* 缓冲区不够：往回退到完整字符边界，只转换能放下的部分 */
+        int b = len;
+        while (b > 0)
+        {
+            int cnt;
+            if (b < len && (((unsigned char)utf8[b]) & 0xC0) == 0x80)
+            {
+                b--;
+                continue;
+            }
+            cnt = MultiByteToWideChar(CP_UTF8, 0, utf8, b, NULL, 0);
+            if (cnt > 0 && cnt <= cap - 1) break;
+            b--;
+        }
+        len = b;
+    }
+    n = MultiByteToWideChar(CP_UTF8, 0, utf8, len, out, cap - 1);
+    if (n > 0) out[n] = 0;
+    else out[0] = 0;
+}
+
+static void append_menu_utf8(HMENU m, UINT flags, UINT_PTR id, const char *text)
+{
+    wchar_t buf[64];
+    to_wide(text, buf, 64);
+    AppendMenuW(m, flags, id, buf);
+}
+
+static void fill_block(HDC dc, int x, int y, int w, int h, COLORREF c)
+{
+    RECT r;
+    r.left = x;
+    r.top = y;
+    r.right = x + w;
+    r.bottom = y + h;
+    SetDCBrushColor(dc, c);
+    FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+}
+
+/* 把按键的虚拟键码转成气泡里显示的单字符，不支持的键返回 0 */
+static char vk_to_char(WPARAM vk)
+{
+    if (vk >= 'A' && vk <= 'Z') return (char)vk;
+    if (vk >= '0' && vk <= '9') return (char)vk;
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9)
+        return (char)('0' + (vk - VK_NUMPAD0));
+    return 0;
+}
+
+static void draw_art_cell(HDC dc, int col, int row, char ch)
+{
+    if (ch == '.') return;
+    fill_block(dc, (ART_OX + col) * g_cell, row * g_cell,
+               g_cell, g_cell, color_of(ch));
+}
+
+static void draw_paw(HDC dc, int col, int row)
+{
+    int pr, pc;
+    for (pr = 0; pr < 4; pr++)
+        for (pc = 0; pc < 4; pc++)
+        {
+            char ch = paw_art[pr][pc];
+            if (ch == '.') continue;
+            fill_block(dc, (ART_OX + col + pc) * g_cell,
+                       (row + pr) * g_cell, g_cell, g_cell, color_of(ch));
+        }
+}
+
+static void draw_cat(HDC dc, const VisualState *vs)
+{
+    int r, c, eye;
+    int left_eye_col[2] = { 6, 15 };
+
+    /* 1. 底图（眼睛区域单独画，跳过） */
+    for (r = 0; r < ART_H; r++)
+    {
+        for (c = 0; c < ART_W; c++)
+        {
+            if (r >= 5 && r <= 7 &&
+                ((c >= 6 && c <= 8) || (c >= 15 && c <= 17)))
+                continue;
+            draw_art_cell(dc, c, r, cat_art[r][c]);
+        }
+    }
+
+    /* 2. 眼睛：睁眼时眼白 + 瞳孔跟随鼠标；眨眼时一条线 */
+    for (eye = 0; eye < 2; eye++)
+    {
+        int ex = (ART_OX + left_eye_col[eye]) * g_cell;
+        int ey = 5 * g_cell;
+        int ew = 3 * g_cell;
+        int eh = 3 * g_cell;
+
+        if (vs->blink)
+        {
+            fill_block(dc, ex, ey, ew, eh, color_of('b'));
+            fill_block(dc, ex, ey + g_cell + g_cell / 4, ew, g_cell / 2,
+                       color_of('o'));
+        }
+        else
+        {
+            fill_block(dc, ex, ey, ew, eh, color_of('w'));
+            fill_block(dc,
+                       (ART_OX + left_eye_col[eye] + 1 + vs->look_x) * g_cell,
+                       (5 + 1 + vs->look_y) * g_cell,
+                       g_cell, g_cell, color_of('k'));
+        }
+    }
+
+    /* 3. 两只爪子，敲键时对应那只抬高 2 格 */
+    draw_paw(dc, 6, vs->paw_left_up ? 17 : 19);
+    draw_paw(dc, 14, vs->paw_right_up ? 17 : 19);
+}
+
+static void draw_key_bubble(HDC dc, const VisualState *vs)
+{
+    int bx, by, bw, bh;
+    RECT tr;
+    char s[2];
+    HFONT old;
+
+    if (!vs->bubble_on || vs->bubble_ch == 0) return;
+
+    bx = 27 * g_cell;
+    by = 1 * g_cell;
+    bw = 6 * g_cell;
+    bh = 4 * g_cell;
+
+    fill_block(dc, bx, by, bw, bh, RGB(60, 40, 25));
+    fill_block(dc, bx + 2, by + 2, bw - 4, bh - 4, RGB(255, 246, 214));
+
+    s[0] = vs->bubble_ch;
+    s[1] = '\0';
+    tr.left = bx;
+    tr.top = by;
+    tr.right = bx + bw;
+    tr.bottom = by + bh;
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(60, 40, 25));
+    old = (HFONT)SelectObject(dc, g_font);
+    DrawTextA(dc, s, 1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, old);
+}
+
+static void release_buffer(void)
+{
+    if (g_memdc)
+    {
+        if (g_mem_old) SelectObject(g_memdc, g_mem_old);
+        g_mem_old = NULL;
+        DeleteDC(g_memdc);
+        g_memdc = NULL;
+    }
+    if (g_membmp)
+    {
+        DeleteObject(g_membmp);
+        g_membmp = NULL;
+    }
+    g_mem_w = 0;
+    g_mem_h = 0;
+}
+
+static int ensure_buffer(HDC ref, int w, int h)
+{
+    if (g_memdc && g_mem_w == w && g_mem_h == h) return 1;
+    release_buffer();
+    g_memdc = CreateCompatibleDC(ref);
+    if (!g_memdc) return 0;
+    g_membmp = CreateCompatibleBitmap(ref, w, h);
+    if (!g_membmp)
+    {
+        release_buffer();
+        return 0;
+    }
+    g_mem_old = SelectObject(g_memdc, g_membmp);
+    g_mem_w = w;
+    g_mem_h = h;
+    return 1;
+}
+
+static int state_equal(const VisualState *a, const VisualState *b)
+{
+    return a->look_x == b->look_x && a->look_y == b->look_y &&
+           a->blink == b->blink &&
+           a->paw_left_up == b->paw_left_up &&
+           a->paw_right_up == b->paw_right_up &&
+           a->bubble_on == b->bubble_on &&
+           a->bubble_ch == b->bubble_ch;
+}
+
+/* 根据当前时间、鼠标位置算出这一帧该长什么样 */
+static void compute_state(VisualState *vs, ULONGLONG now)
+{
+    RECT wr;
+    POINT pt;
+    int cx, cy, dead_x, dead_y;
+
+    memset(vs, 0, sizeof(*vs));
+    vs->blink = (now < g_blink_until) ? 1 : 0;
+    vs->paw_left_up = (g_paw_side == 0 && now < g_paw_until) ? 1 : 0;
+    vs->paw_right_up = (g_paw_side == 1 && now < g_paw_until) ? 1 : 0;
+    vs->bubble_on = ((now < g_key_until) && g_key_char != 0) ? 1 : 0;
+    vs->bubble_ch = vs->bubble_on ? g_key_char : 0;
+
+    if (g_hwnd == NULL) return;
+    /* 瞳孔朝向鼠标：以猫脸中心为原点，偏离死区才转向 */
+    GetCursorPos(&pt);
+    GetWindowRect(g_hwnd, &wr);
+    cx = wr.left + (ART_OX + 12) * g_cell;
+    cy = wr.top + 6 * g_cell;
+    dead_x = 2 * g_cell;
+    dead_y = (g_cell * 3) / 2;
+    if (pt.x < cx - dead_x) vs->look_x = -1;
+    else if (pt.x > cx + dead_x) vs->look_x = 1;
+    if (pt.y < cy - dead_y) vs->look_y = -1;
+    else if (pt.y > cy + dead_y) vs->look_y = 1;
+}
+
+static void paint(HDC hdc)
+{
+    RECT rc;
+    VisualState vs;
+    int w, h;
+    ULONGLONG now;
+
+    GetClientRect(g_hwnd, &rc);
+    w = rc.right;
+    h = rc.bottom;
+    if (w <= 0 || h <= 0) return;
+
+    if (!ensure_buffer(hdc, w, h)) return;
+    fill_block(g_memdc, 0, 0, w, h, KEY_COLOR);
+
+    now = GetTickCount64();
+    compute_state(&vs, now);
+    g_last_state = vs;
+
+    draw_cat(g_memdc, &vs);
+    draw_key_bubble(g_memdc, &vs);
+
+    BitBlt(hdc, 0, 0, w, h, g_memdc, 0, 0, SRCCOPY);
+}
+
+/* 用像素小猫生成 32x32 的托盘图标（带 Alpha） */
+static HICON make_cat_icon(void)
+{
+    const int S = 32;
+    BITMAPINFO bmi;
+    void *bits = NULL;
+    HBITMAP color, mask;
+    ICONINFO ii;
+    HICON ic;
+    int r, c;
+
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = S;
+    bmi.bmiHeader.biHeight = -S;        /* 负数 = 从上到下 */
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    color = CreateDIBSection(NULL, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!color || !bits) return NULL;
+    memset(bits, 0, (size_t)S * (size_t)S * 4);
+
+    for (r = 0; r < ART_H; r++)
+    {
+        for (c = 0; c < ART_W; c++)
+        {
+            char ch = cat_art[r][c];
+            int x = 4 + c, y = 4 + r;
+            COLORREF col;
+            unsigned char *p;
+            if (ch == '.') continue;
+            col = color_of(ch);
+            p = (unsigned char *)bits + ((size_t)y * (size_t)S + (size_t)x) * 4;
+            p[0] = GetBValue(col);
+            p[1] = GetGValue(col);
+            p[2] = GetRValue(col);
+            p[3] = 255;
+        }
+    }
+
+    mask = CreateBitmap(S, S, 1, 1, NULL);
+    memset(&ii, 0, sizeof(ii));
+    ii.fIcon = TRUE;
+    ii.hbmColor = color;
+    ii.hbmMask = mask;
+    ic = CreateIconIndirect(&ii);
+    DeleteObject(color);
+    DeleteObject(mask);
+    return ic;
+}
+
+static void tray_add(HWND hwnd)
+{
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = g_tray_icon ? g_tray_icon : LoadIconA(NULL, IDI_APPLICATION);
+    to_wide("KeyCat", nid.szTip,
+            (int)(sizeof(nid.szTip) / sizeof(nid.szTip[0])));
+    g_tray_added = Shell_NotifyIconW(NIM_ADD, &nid) ? 1 : 0;
+}
+
+static void tray_remove(HWND hwnd)
+{
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    g_tray_added = 0;
+}
+
+/* 把 (x, y) 为左上角、宽 w 高 h 的窗口钳制在当前工作区内，避免拖出屏幕找不回来 */
+static void clamp_to_workarea(int *x, int *y, int w, int h)
+{
+    RECT wa;
+    if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0)) return;
+    if (*x + w > wa.right) *x = wa.right - w;
+    if (*x < wa.left) *x = wa.left;
+    if (*y + h > wa.bottom) *y = wa.bottom - h;
+    if (*y < wa.top) *y = wa.top;
+}
+
+static void keep_window_on_screen(HWND hwnd)
+{
+    RECT r;
+    int x, y, w, h;
+    GetWindowRect(hwnd, &r);
+    x = r.left;
+    y = r.top;
+    w = r.right - r.left;
+    h = r.bottom - r.top;
+    clamp_to_workarea(&x, &y, w, h);
+    if (x != r.left || y != r.top)
+        SetWindowPos(hwnd, NULL, x, y, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void center_window(HWND hwnd)
+{
+    RECT wa;
+    int w = GRID_W * g_cell;
+    int h = GRID_H * g_cell;
+    int x, y;
+    SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0);
+    x = wa.left + (wa.right - wa.left - w) / 2;
+    y = wa.top + (wa.bottom - wa.top - h) / 2;
+    clamp_to_workarea(&x, &y, w, h);
+    SetWindowPos(hwnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void set_scale(HWND hwnd, int cell)
+{
+    RECT r;
+    int w = GRID_W * cell;
+    int h = GRID_H * cell;
+    int x, y;
+    g_cell = cell;
+    GetWindowRect(hwnd, &r);
+    x = r.left;
+    y = r.top;
+    clamp_to_workarea(&x, &y, w, h);
+    SetWindowPos(hwnd, NULL, x, y, w, h,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    if (g_font) DeleteObject(g_font);
+    g_font = CreateFontA(-(cell * 3), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                         CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                         DEFAULT_PITCH | FF_SWISS, "Consolas");
+    InvalidateRect(hwnd, NULL, TRUE);
+}
+
+static void do_command(HWND hwnd, int cmd)
+{
+    switch (cmd)
+    {
+    case IDM_SMALL: set_scale(hwnd, 6); break;
+    case IDM_MEDIUM: set_scale(hwnd, 8); break;
+    case IDM_BIG: set_scale(hwnd, 10); break;
+    case IDM_TOPMOST:
+        g_topmost = !g_topmost;
+        SetWindowPos(hwnd, g_topmost ? HWND_TOPMOST : HWND_NOTOPMOST,
+                     0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        break;
+    case IDM_CENTER: center_window(hwnd); break;
+    case IDM_EXIT: DestroyWindow(hwnd); break;
+    default: break;
+    }
+}
+
+static void show_menu(HWND hwnd)
+{
+    HMENU m;
+    POINT pt;
+    int cmd;
+
+    m = CreatePopupMenu();
+    append_menu_utf8(m, MF_STRING | (g_cell == 6 ? MF_CHECKED : 0),
+                     IDM_SMALL, "小号");
+    append_menu_utf8(m, MF_STRING | (g_cell == 8 ? MF_CHECKED : 0),
+                     IDM_MEDIUM, "中号");
+    append_menu_utf8(m, MF_STRING | (g_cell == 10 ? MF_CHECKED : 0),
+                     IDM_BIG, "大号");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    append_menu_utf8(m, MF_STRING | (g_topmost ? MF_CHECKED : 0),
+                     IDM_TOPMOST, "始终置顶");
+    append_menu_utf8(m, MF_STRING, IDM_CENTER, "回到屏幕中央");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    append_menu_utf8(m, MF_STRING, IDM_EXIT, "退出");
+
+    GetCursorPos(&pt);
+    SetForegroundWindow(hwnd);
+    cmd = TrackPopupMenu(m,
+                         TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                         pt.x, pt.y, 0, hwnd, NULL);
+    DestroyMenu(m);
+    if (cmd) do_command(hwnd, cmd);
+    PostMessageA(hwnd, WM_NULL, 0, 0);
+}
+
+static LRESULT CALLBACK kb_proc(int nCode, WPARAM wParam, LPARAM lParam)
+{
+    if (nCode == HC_ACTION &&
+        (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN))
+    {
+        KBDLLHOOKSTRUCT *k = (KBDLLHOOKSTRUCT *)lParam;
+        if (g_hwnd)
+            PostMessageA(g_hwnd, WM_KEY_HOOK, (WPARAM)k->vkCode, 0);
+    }
+    return CallNextHookEx(g_kb_hook, nCode, wParam, lParam);
+}
+
+static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (g_taskbar_created != 0 && msg == g_taskbar_created)
+    {
+        /* 资源管理器重启后重新加回托盘图标 */
+        tray_add(hwnd);
+        return 0;
+    }
+
+    switch (msg)
+    {
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        paint(hdc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_TIMER:
+    {
+        ULONGLONG now = GetTickCount64();
+        VisualState vs;
+        if (now >= g_next_blink)
+        {
+            g_blink_until = now + 140;
+            g_next_blink = now + 2500 + (ULONGLONG)(rand() % 2800);
+        }
+        /* 只在画面真的变了才重绘，空闲时几乎不占 CPU */
+        compute_state(&vs, now);
+        if (!state_equal(&vs, &g_last_state))
+            InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
+    case WM_KEY_HOOK:
+    {
+        ULONGLONG now = GetTickCount64();
+        char ch = vk_to_char(wp);
+        g_paw_side ^= 1;
+        g_paw_until = now + 110;
+        if (ch != 0)
+        {
+            g_key_char = ch;
+            g_key_until = now + 550;
+        }
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
+    case WM_LBUTTONDOWN:
+        g_dragging = 1;
+        SetCapture(hwnd);
+        GetCursorPos(&g_drag_cursor);
+        GetWindowRect(hwnd, &g_drag_rect);
+        return 0;
+    case WM_MOUSEMOVE:
+        if (g_dragging)
+        {
+            POINT pt;
+            int nx, ny;
+            GetCursorPos(&pt);
+            nx = g_drag_rect.left + (pt.x - g_drag_cursor.x);
+            ny = g_drag_rect.top + (pt.y - g_drag_cursor.y);
+            clamp_to_workarea(&nx, &ny, GRID_W * g_cell, GRID_H * g_cell);
+            SetWindowPos(hwnd, NULL, nx, ny, 0, 0,
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        if (g_dragging)
+        {
+            g_dragging = 0;
+            ReleaseCapture();
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        /* 拖动中途被切走鼠标捕获（Alt+Tab、弹窗等）时结束拖动，
+           否则回来移动鼠标小猫会一直粘着光标跑 */
+        g_dragging = 0;
+        return 0;
+    case WM_RBUTTONUP:
+        show_menu(hwnd);
+        return 0;
+    case WM_DISPLAYCHANGE:
+        keep_window_on_screen(hwnd);
+        InvalidateRect(hwnd, NULL, TRUE);
+        return 0;
+    case WM_SETTINGCHANGE:
+        if (wp == SPI_SETWORKAREA)
+        {
+            keep_window_on_screen(hwnd);
+            InvalidateRect(hwnd, NULL, TRUE);
+        }
+        return 0;
+    case WM_TRAY:
+    {
+        UINT ev = (UINT)LOWORD(lp);
+        if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU)
+            show_menu(hwnd);
+        else if (ev == WM_LBUTTONDBLCLK)
+        {
+            center_window(hwnd);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        return 0;
+    }
+    case WM_COMMAND:
+        do_command(hwnd, LOWORD(wp));
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, 1);
+        if (g_kb_hook)
+        {
+            UnhookWindowsHookEx(g_kb_hook);
+            g_kb_hook = NULL;
+        }
+        if (g_tray_added) tray_remove(hwnd);
+        g_hwnd = NULL;
+        PostQuitMessage(0);
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+#ifndef KEYCAT_NO_MAIN
+int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev,
+                   LPSTR lpCmd, int nShow)
+{
+    WNDCLASSEXA wc;
+    RECT wa;
+    MSG msg;
+    int w, h, x, y;
+    DWORD ex;
+    HANDLE mutex;
+    wchar_t mutex_name[64];
+
+    (void)hPrev;
+    (void)lpCmd;
+    (void)nShow;
+
+    SetProcessDPIAware();
+
+    /* 单实例：已经有一只小猫在跑时，把旧的拉回屏幕中央并退出 */
+    to_wide("Local\\KeyCatSingleInstance", mutex_name, 64);
+    mutex = CreateMutexW(NULL, TRUE, mutex_name);
+    if (mutex != NULL && GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        HWND old = FindWindowA("KeyCatWnd", NULL);
+        if (old != NULL)
+            PostMessageA(old, WM_COMMAND, IDM_CENTER, 0);
+        CloseHandle(mutex);
+        return 0;
+    }
+
+    srand((unsigned)GetTickCount());
+    g_next_blink = GetTickCount64() + 2500;
+    g_tray_icon = make_cat_icon();
+
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = wnd_proc;
+    wc.hInstance = hInst;
+    wc.hIcon = g_tray_icon ? g_tray_icon : LoadIconA(NULL, IDI_APPLICATION);
+    wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
+    wc.lpszClassName = "KeyCatWnd";
+    if (!RegisterClassExA(&wc))
+    {
+        if (mutex) CloseHandle(mutex);
+        return 1;
+    }
+
+    g_taskbar_created = RegisterWindowMessageA("TaskbarCreated");
+
+    SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0);
+    w = GRID_W * g_cell;
+    h = GRID_H * g_cell;
+    x = wa.right - w - 40;
+    if (x < wa.left) x = wa.left;
+    y = wa.bottom - h - 30;
+    if (y < wa.top) y = wa.top;
+
+    ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW |
+         (g_topmost ? WS_EX_TOPMOST : 0);
+    g_hwnd = CreateWindowExA(ex, "KeyCatWnd", "KeyCat",
+                             WS_POPUP, x, y, w, h,
+                             NULL, NULL, hInst, NULL);
+    if (!g_hwnd)
+    {
+        if (mutex) CloseHandle(mutex);
+        return 1;
+    }
+
+    SetLayeredWindowAttributes(g_hwnd, KEY_COLOR, 0, LWA_COLORKEY);
+
+    g_font = CreateFontA(-(g_cell * 3), 0, 0, 0, FW_BOLD,
+                         FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                         ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS,
+                         "Consolas");
+
+    g_kb_hook = SetWindowsHookExA(WH_KEYBOARD_LL, kb_proc, hInst, 0);
+    tray_add(g_hwnd);
+
+    ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+    UpdateWindow(g_hwnd);
+    SetTimer(g_hwnd, 1, 33, NULL);
+
+    while (GetMessageA(&msg, NULL, 0, 0) > 0)
+    {
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+
+    release_buffer();
+    if (g_font) { DeleteObject(g_font); g_font = NULL; }
+    if (g_tray_icon) { DestroyIcon(g_tray_icon); g_tray_icon = NULL; }
+    if (mutex) { ReleaseMutex(mutex); CloseHandle(mutex); }
+    return (int)msg.wParam;
+}
+#endif
