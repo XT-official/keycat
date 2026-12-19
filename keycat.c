@@ -168,7 +168,7 @@ static COLORREF color_of(char ch)
 static void to_wide(const char *utf8, wchar_t *out, int cap)
 {
     int n, len, need;
-    if (cap <= 0) return;
+    if (out == NULL || cap <= 0) return;
     out[0] = 0;
     if (utf8 == NULL || utf8[0] == '\0' || cap == 1) return;
     len = (int)strlen(utf8);
@@ -496,7 +496,7 @@ static void paint(HDC hdc)
     int w, h;
     ULONGLONG now;
 
-    GetClientRect(g_hwnd, &rc);
+    if (!GetClientRect(g_hwnd, &rc)) return;
     w = rc.right;
     h = rc.bottom;
     if (w <= 0 || h <= 0) return;
@@ -537,7 +537,12 @@ static HICON make_cat_icon(void)
     bmi.bmiHeader.biCompression = BI_RGB;
 
     color = CreateDIBSection(NULL, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
-    if (!color || !bits) return NULL;
+    if (!color) return NULL;
+    if (!bits)
+    {
+        DeleteObject(color);
+        return NULL;
+    }
     memset(bits, 0, (size_t)S * (size_t)S * 4);
 
     for (r = 0; r < ART_H; r++)
@@ -579,6 +584,7 @@ static HICON make_cat_icon(void)
 static void tray_add(HWND hwnd)
 {
     NOTIFYICONDATAW nid;
+    if (g_tray_added) return;
     memset(&nid, 0, sizeof(nid));
     nid.cbSize = sizeof(nid);
     nid.hWnd = hwnd;
@@ -594,7 +600,7 @@ static void tray_add(HWND hwnd)
 static void tray_set_tip(HWND hwnd, const char *tip)
 {
     NOTIFYICONDATAW nid;
-    if (!g_tray_added) return;
+    if (!g_tray_added || hwnd == NULL) return;
     memset(&nid, 0, sizeof(nid));
     nid.cbSize = sizeof(nid);
     nid.hWnd = hwnd;
@@ -608,6 +614,7 @@ static void tray_set_tip(HWND hwnd, const char *tip)
 static void tray_remove(HWND hwnd)
 {
     NOTIFYICONDATAW nid;
+    if (!g_tray_added) return;
     memset(&nid, 0, sizeof(nid));
     nid.cbSize = sizeof(nid);
     nid.hWnd = hwnd;
@@ -666,7 +673,7 @@ static void keep_window_on_screen(HWND hwnd)
 {
     RECT r;
     int x, y, w, h;
-    GetWindowRect(hwnd, &r);
+    if (!GetWindowRect(hwnd, &r)) return;
     x = r.left;
     y = r.top;
     w = r.right - r.left;
@@ -757,9 +764,15 @@ static void do_command(HWND hwnd, int cmd)
 static void show_menu(HWND hwnd)
 {
     HMENU m;
-    POINT pt;
+    POINT pt = { 0, 0 };
     int cmd;
 
+    if (!IsWindow(hwnd)) return;
+    if (g_dragging)
+    {
+        g_dragging = 0;
+        ReleaseCapture();
+    }
     m = CreatePopupMenu();
     if (m == NULL) return;
     append_menu_utf8(m, MF_STRING | (g_cell == 6 ? MF_CHECKED : 0),
@@ -775,7 +788,11 @@ static void show_menu(HWND hwnd)
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     append_menu_utf8(m, MF_STRING, IDM_EXIT, "退出");
 
-    GetCursorPos(&pt);
+    if (!GetCursorPos(&pt))
+    {
+        pt.x = 0;
+        pt.y = 0;
+    }
     SetForegroundWindow(hwnd);
     cmd = TrackPopupMenu(m,
                          TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
@@ -856,10 +873,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_LBUTTONDOWN:
-        g_dragging = 1;
-        SetCapture(hwnd);
-        GetCursorPos(&g_drag_cursor);
-        GetWindowRect(hwnd, &g_drag_rect);
+        if (GetCursorPos(&g_drag_cursor) && GetWindowRect(hwnd, &g_drag_rect))
+        {
+            g_dragging = 1;
+            SetCapture(hwnd);
+        }
         return 0;
     case WM_MOUSEMOVE:
         if (g_dragging)
@@ -867,14 +885,15 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             POINT pt;
             RECT cur;
             int nx, ny;
-            GetCursorPos(&pt);
-            nx = g_drag_rect.left + (pt.x - g_drag_cursor.x);
-            ny = g_drag_rect.top + (pt.y - g_drag_cursor.y);
-            clamp_to_workarea(&nx, &ny, GRID_W * g_cell, GRID_H * g_cell);
-            GetWindowRect(hwnd, &cur);
-            if (cur.left != nx || cur.top != ny)
-                SetWindowPos(hwnd, NULL, nx, ny, 0, 0,
-                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            if (GetCursorPos(&pt) && GetWindowRect(hwnd, &cur))
+            {
+                nx = g_drag_rect.left + (pt.x - g_drag_cursor.x);
+                ny = g_drag_rect.top + (pt.y - g_drag_cursor.y);
+                clamp_to_workarea(&nx, &ny, GRID_W * g_cell, GRID_H * g_cell);
+                if (cur.left != nx || cur.top != ny)
+                    SetWindowPos(hwnd, NULL, nx, ny, 0, 0,
+                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
         }
         return 0;
     case WM_LBUTTONUP:
@@ -923,6 +942,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_DESTROY:
         KillTimer(hwnd, 1);
+        if (g_dragging)
+        {
+            g_dragging = 0;
+            ReleaseCapture();
+        }
         if (g_kb_hook)
         {
             UnhookWindowsHookEx(g_kb_hook);
@@ -950,6 +974,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev,
     HANDLE mutex;
     wchar_t mutex_name[64];
 
+    memset(&msg, 0, sizeof(msg));
     (void)hPrev;
     (void)lpCmd;
     (void)nShow;
@@ -1040,9 +1065,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev,
     }
 
     release_buffer();
+    if (g_tray_added && g_hwnd != NULL)
+        tray_remove(g_hwnd);
     if (g_font) { DeleteObject(g_font); g_font = NULL; }
     if (g_keyfont) { DeleteObject(g_keyfont); g_keyfont = NULL; }
     if (g_tray_icon) { DestroyIcon(g_tray_icon); g_tray_icon = NULL; }
+    UnregisterClassA("KeyCatWnd", hInst);
     if (mutex) { ReleaseMutex(mutex); CloseHandle(mutex); }
     return (int)msg.wParam;
 }
