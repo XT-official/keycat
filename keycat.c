@@ -23,10 +23,43 @@
 #include <string.h>
 
 #define GRID_W 34          /* 窗口方格总宽：左侧 2 格留白 + 24 格小猫 + 右侧气泡区 */
-#define GRID_H 23
+#define GRID_H 32          /* 上面 23 格小猫 + 下面 8 格键盘 + 1 格间隔 */
 #define ART_W 24
 #define ART_H 23
 #define ART_OX 2           /* 小猫像素画在方格中的起始列 */
+
+/* 键盘区域（放在小猫前面的下方） */
+#define KB_X 2             /* 键盘左边界（格） */
+#define KB_Y 24            /* 键盘上边界（格） */
+#define KB_W 30            /* 键盘宽（格） */
+#define KB_H 8             /* 键盘高（格，4 行 × 2 格） */
+
+typedef struct {
+    int row;               /* 第几行：0 数字行 / 1 QWERTY / 2 ASDF / 3 ZXCV */
+    int x;                 /* 起始列（格） */
+    int w;                 /* 宽度（格） */
+    int vk;                /* 虚拟键码 */
+    const char *label;     /* 键帽文字；空格键为 NULL，画一条横杠 */
+} KeyDef;
+
+/* 简化版键盘：数字行 + 三行字母 + 空格，够小猫按到对应位置 */
+static const KeyDef keyboard_keys[] = {
+    {0, 2, 3, '1', "1"}, {0, 5, 3, '2', "2"}, {0, 8, 3, '3', "3"},
+    {0, 11, 3, '4', "4"}, {0, 14, 3, '5', "5"}, {0, 17, 3, '6', "6"},
+    {0, 20, 3, '7', "7"}, {0, 23, 3, '8', "8"}, {0, 26, 3, '9', "9"},
+    {0, 29, 3, '0', "0"},
+    {1, 2, 3, 'Q', "Q"}, {1, 5, 3, 'W', "W"}, {1, 8, 3, 'E', "E"},
+    {1, 11, 3, 'R', "R"}, {1, 14, 3, 'T', "T"}, {1, 17, 3, 'Y', "Y"},
+    {1, 20, 3, 'U', "U"}, {1, 23, 3, 'I', "I"}, {1, 26, 3, 'O', "O"},
+    {1, 29, 3, 'P', "P"},
+    {2, 3, 3, 'A', "A"}, {2, 6, 3, 'S', "S"}, {2, 9, 3, 'D', "D"},
+    {2, 12, 3, 'F', "F"}, {2, 15, 3, 'G', "G"}, {2, 18, 3, 'H', "H"},
+    {2, 21, 3, 'J', "J"}, {2, 24, 3, 'K', "K"}, {2, 27, 3, 'L', "L"},
+    {3, 3, 3, 'Z', "Z"}, {3, 6, 3, 'X', "X"}, {3, 9, 3, 'C', "C"},
+    {3, 12, 3, 'V', "V"}, {3, 15, 3, 'B', "B"}, {3, 18, 3, 'N', "N"},
+    {3, 21, 3, 'M', "M"}, {3, 24, 7, VK_SPACE, NULL}
+};
+#define KEY_COUNT ((int)(sizeof(keyboard_keys) / sizeof(keyboard_keys[0])))
 
 #define WM_TRAY (WM_APP + 1)
 #define WM_KEY_HOOK (WM_APP + 2)
@@ -79,6 +112,7 @@ static HWND g_hwnd;
 static HHOOK g_kb_hook;
 static HICON g_tray_icon;
 static HFONT g_font;
+static HFONT g_keyfont;
 static HDC g_memdc;
 static HBITMAP g_membmp;
 static HGDIOBJ g_mem_old;
@@ -90,6 +124,7 @@ static RECT g_drag_rect;
 static POINT g_drag_cursor;
 static int g_paw_side = 0;        /* 0 左爪，1 右爪 */
 static ULONGLONG g_paw_until = 0;
+static int g_hit_key = -1;        /* 正在敲的键盘键编号，-1 表示没有 */
 static char g_key_char = 0;
 static ULONGLONG g_key_until = 0;
 static ULONGLONG g_blink_until = 0;
@@ -101,7 +136,9 @@ static int g_tray_added = 0;
 typedef struct {
     int look_x, look_y;
     int blink;
-    int paw_left_up, paw_right_up;
+    int paw_left_up, paw_right_up;  /* 按到不在地图上的键时，猫爪原地抬起 */
+    int key_hit;                    /* 敲到的键盘键编号，-1 表示没有 */
+    int key_side;                   /* 用哪只爪子敲：0 左 1 右 */
     int bubble_on;
     char bubble_ch;
 } VisualState;
@@ -185,6 +222,16 @@ static char vk_to_char(WPARAM vk)
     return 0;
 }
 
+static int vk_to_key_index(WPARAM vk)
+{
+    int i, want = (int)vk;
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9)
+        want = '0' + (int)(vk - VK_NUMPAD0);
+    for (i = 0; i < KEY_COUNT; i++)
+        if (keyboard_keys[i].vk == want) return i;
+    return -1;
+}
+
 static void draw_art_cell(HDC dc, int col, int row, char ch)
 {
     if (ch == '.') return;
@@ -246,9 +293,84 @@ static void draw_cat(HDC dc, const VisualState *vs)
         }
     }
 
-    /* 3. 两只爪子，敲键时对应那只抬高 2 格 */
-    draw_paw(dc, 6, vs->paw_left_up ? 17 : 19);
-    draw_paw(dc, 14, vs->paw_right_up ? 17 : 19);
+    /* 3. 两只爪子：敲到键盘上的键时，对应的爪子移到键帽上；否则留在原地 */
+    if (!(vs->key_hit >= 0 && vs->key_side == 0))
+        draw_paw(dc, 6, vs->paw_left_up ? 17 : 19);
+    if (!(vs->key_hit >= 0 && vs->key_side == 1))
+        draw_paw(dc, 14, vs->paw_right_up ? 17 : 19);
+}
+
+/* 画小猫前面的迷你键盘；被敲的键会高亮 */
+static void draw_keyboard(HDC dc, const VisualState *vs)
+{
+    int i;
+    int gap = g_cell / 8;
+
+    if (gap < 1) gap = 1;
+    fill_block(dc, KB_X * g_cell, KB_Y * g_cell,
+               KB_W * g_cell, KB_H * g_cell, RGB(52, 54, 62));
+
+    for (i = 0; i < KEY_COUNT; i++)
+    {
+        const KeyDef *k = &keyboard_keys[i];
+        int kx = k->x * g_cell;
+        int ky = (KB_Y + k->row * 2) * g_cell;
+        int kw = k->w * g_cell;
+        int kh = 2 * g_cell;
+        int pressed = (vs->key_hit == i) ? 1 : 0;
+        HFONT old;
+
+        fill_block(dc, kx + gap, ky + gap, kw - 2 * gap, kh - 2 * gap,
+                   pressed ? RGB(255, 196, 92) : RGB(238, 238, 232));
+
+        if (k->label != NULL && k->label[0] != '\0')
+        {
+            RECT tr;
+            tr.left = kx;
+            tr.top = ky;
+            tr.right = kx + kw;
+            tr.bottom = ky + kh;
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, pressed ? RGB(50, 30, 10) : RGB(55, 55, 62));
+            old = (HFONT)SelectObject(dc, g_keyfont ? g_keyfont : g_font);
+            DrawTextA(dc, k->label, -1, &tr,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
+            SelectObject(dc, old);
+        }
+        else
+        {
+            /* 空格键：中间画一条横杠 */
+            int bw = kw * 2 / 5;
+            int bh = g_cell / 2;
+            if (bh < 2) bh = 2;
+            fill_block(dc, kx + (kw - bw) / 2, ky + (kh - bh) / 2, bw, bh,
+                       pressed ? RGB(80, 50, 15) : RGB(125, 125, 130));
+        }
+    }
+}
+
+/* 敲键盘时，在小猫对应的键帽上画一只小爪子 */
+static void draw_hit_paw(HDC dc, const VisualState *vs)
+{
+    const KeyDef *k;
+    int u, px, py, pr, pc;
+
+    if (vs->key_hit < 0 || vs->key_hit >= KEY_COUNT) return;
+    k = &keyboard_keys[vs->key_hit];
+    u = g_cell / 2;
+    if (u < 2) u = 2;
+    px = k->x * g_cell + (k->w * g_cell - 4 * u) / 2;
+    py = (KB_Y + k->row * 2) * g_cell + (2 * g_cell - 4 * u) / 2;
+
+    for (pr = 0; pr < 4; pr++)
+    {
+        for (pc = 0; pc < 4; pc++)
+        {
+            char ch = paw_art[pr][pc];
+            if (ch == '.') continue;
+            fill_block(dc, px + pc * u, py + pr * u, u, u, color_of(ch));
+        }
+    }
 }
 
 static void draw_key_bubble(HDC dc, const VisualState *vs)
@@ -323,6 +445,8 @@ static int state_equal(const VisualState *a, const VisualState *b)
            a->blink == b->blink &&
            a->paw_left_up == b->paw_left_up &&
            a->paw_right_up == b->paw_right_up &&
+           a->key_hit == b->key_hit &&
+           a->key_side == b->key_side &&
            a->bubble_on == b->bubble_on &&
            a->bubble_ch == b->bubble_ch;
 }
@@ -336,8 +460,13 @@ static void compute_state(VisualState *vs, ULONGLONG now)
 
     memset(vs, 0, sizeof(*vs));
     vs->blink = (now < g_blink_until) ? 1 : 0;
-    vs->paw_left_up = (g_paw_side == 0 && now < g_paw_until) ? 1 : 0;
-    vs->paw_right_up = (g_paw_side == 1 && now < g_paw_until) ? 1 : 0;
+    vs->key_hit = (now < g_paw_until) ? g_hit_key : -1;
+    vs->key_side = g_paw_side;
+    if (vs->key_hit < 0)
+    {
+        vs->paw_left_up = (g_paw_side == 0 && now < g_paw_until) ? 1 : 0;
+        vs->paw_right_up = (g_paw_side == 1 && now < g_paw_until) ? 1 : 0;
+    }
     vs->bubble_on = ((now < g_key_until) && g_key_char != 0) ? 1 : 0;
     vs->bubble_ch = vs->bubble_on ? g_key_char : 0;
 
@@ -376,6 +505,8 @@ static void paint(HDC hdc)
 
     draw_cat(g_memdc, &vs);
     draw_key_bubble(g_memdc, &vs);
+    draw_keyboard(g_memdc, &vs);
+    draw_hit_paw(g_memdc, &vs);
 
     BitBlt(hdc, 0, 0, w, h, g_memdc, 0, 0, SRCCOPY);
 }
@@ -497,6 +628,21 @@ static void center_window(HWND hwnd)
     SetWindowPos(hwnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+static void make_fonts(int cell)
+{
+    if (g_font) { DeleteObject(g_font); g_font = NULL; }
+    if (g_keyfont) { DeleteObject(g_keyfont); g_keyfont = NULL; }
+    g_font = CreateFontA(-(cell * 3), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                         CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                         DEFAULT_PITCH | FF_SWISS, "Consolas");
+    g_keyfont = CreateFontA(-(cell * 3 / 2), 0, 0, 0, FW_BOLD,
+                            FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                            ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS,
+                            "Consolas");
+}
+
 static void set_scale(HWND hwnd, int cell)
 {
     RECT r;
@@ -510,11 +656,7 @@ static void set_scale(HWND hwnd, int cell)
     clamp_to_workarea(&x, &y, w, h);
     SetWindowPos(hwnd, NULL, x, y, w, h,
                  SWP_NOZORDER | SWP_NOACTIVATE);
-    if (g_font) DeleteObject(g_font);
-    g_font = CreateFontA(-(cell * 3), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                         CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                         DEFAULT_PITCH | FF_SWISS, "Consolas");
+    make_fonts(cell);
     InvalidateRect(hwnd, NULL, TRUE);
 }
 
@@ -617,7 +759,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         ULONGLONG now = GetTickCount64();
         char ch = vk_to_char(wp);
         g_paw_side ^= 1;
-        g_paw_until = now + 110;
+        g_paw_until = now + 140;
+        g_hit_key = vk_to_key_index(wp);
         if (ch != 0)
         {
             g_key_char = ch;
@@ -776,11 +919,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev,
 
     SetLayeredWindowAttributes(g_hwnd, KEY_COLOR, 0, LWA_COLORKEY);
 
-    g_font = CreateFontA(-(g_cell * 3), 0, 0, 0, FW_BOLD,
-                         FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                         ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS,
-                         "Consolas");
+    g_font = NULL;
+    g_keyfont = NULL;
+    make_fonts(g_cell);
 
     g_kb_hook = SetWindowsHookExA(WH_KEYBOARD_LL, kb_proc, hInst, 0);
     tray_add(g_hwnd);
@@ -797,6 +938,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev,
 
     release_buffer();
     if (g_font) { DeleteObject(g_font); g_font = NULL; }
+    if (g_keyfont) { DeleteObject(g_keyfont); g_keyfont = NULL; }
     if (g_tray_icon) { DestroyIcon(g_tray_icon); g_tray_icon = NULL; }
     if (mutex) { ReleaseMutex(mutex); CloseHandle(mutex); }
     return (int)msg.wParam;
