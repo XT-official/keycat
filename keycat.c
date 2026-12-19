@@ -60,6 +60,9 @@ static const KeyDef keyboard_keys[] = {
     {3, 21, 3, 'M', "M"}, {3, 24, 7, VK_SPACE, NULL}
 };
 #define KEY_COUNT ((int)(sizeof(keyboard_keys) / sizeof(keyboard_keys[0])))
+_Static_assert(KEY_COUNT == 37, "keyboard layout changed");
+_Static_assert(KB_Y + KB_H == GRID_H, "keyboard must fit inside grid height");
+_Static_assert(KB_X + KB_W <= GRID_W, "keyboard must fit inside grid width");
 
 #define WM_TRAY (WM_APP + 1)
 #define WM_KEY_HOOK (WM_APP + 2)
@@ -219,6 +222,7 @@ static char vk_to_char(WPARAM vk)
     if (vk >= '0' && vk <= '9') return (char)vk;
     if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9)
         return (char)('0' + (vk - VK_NUMPAD0));
+    if (vk == VK_SPACE) return '_';
     return 0;
 }
 
@@ -332,7 +336,8 @@ static void draw_keyboard(HDC dc, const VisualState *vs)
             tr.bottom = ky + kh;
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, pressed ? RGB(50, 30, 10) : RGB(55, 55, 62));
-            old = (HFONT)SelectObject(dc, g_keyfont ? g_keyfont : g_font);
+            old = (HFONT)SelectObject(dc, g_keyfont ? g_keyfont :
+                                      (g_font ? g_font : (HFONT)GetStockObject(DEFAULT_GUI_FONT)));
             DrawTextA(dc, k->label, -1, &tr,
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
             SelectObject(dc, old);
@@ -398,7 +403,7 @@ static void draw_key_bubble(HDC dc, const VisualState *vs)
     tr.bottom = by + bh;
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, RGB(60, 40, 25));
-    old = (HFONT)SelectObject(dc, g_font);
+    old = (HFONT)SelectObject(dc, g_font ? g_font : (HFONT)GetStockObject(DEFAULT_GUI_FONT));
     DrawTextA(dc, s, 1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     SelectObject(dc, old);
 }
@@ -417,6 +422,7 @@ static void release_buffer(void)
         DeleteObject(g_membmp);
         g_membmp = NULL;
     }
+    g_mem_old = NULL;
     g_mem_w = 0;
     g_mem_h = 0;
 }
@@ -472,8 +478,7 @@ static void compute_state(VisualState *vs, ULONGLONG now)
 
     if (g_hwnd == NULL) return;
     /* 瞳孔朝向鼠标：以猫脸中心为原点，偏离死区才转向 */
-    GetCursorPos(&pt);
-    GetWindowRect(g_hwnd, &wr);
+    if (!GetCursorPos(&pt) || !GetWindowRect(g_hwnd, &wr)) return;
     cx = wr.left + (ART_OX + 12) * g_cell;
     cy = wr.top + 6 * g_cell;
     dead_x = 2 * g_cell;
@@ -521,6 +526,7 @@ static HICON make_cat_icon(void)
     ICONINFO ii;
     HICON ic;
     int r, c;
+    unsigned char mask_bits[128];   /* 32 行 × 4 字节（1bpp） */
 
     memset(&bmi, 0, sizeof(bmi));
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -552,7 +558,14 @@ static HICON make_cat_icon(void)
         }
     }
 
-    mask = CreateBitmap(S, S, 1, 1, NULL);
+    /* 掩码位图必须清零，否则未初始化的数据会让托盘图标边缘出现杂点 */
+    memset(mask_bits, 0, sizeof(mask_bits));
+    mask = CreateBitmap(S, S, 1, 1, mask_bits);
+    if (!mask)
+    {
+        DeleteObject(color);
+        return NULL;
+    }
     memset(&ii, 0, sizeof(ii));
     ii.fIcon = TRUE;
     ii.hbmColor = color;
@@ -578,6 +591,20 @@ static void tray_add(HWND hwnd)
     g_tray_added = Shell_NotifyIconW(NIM_ADD, &nid) ? 1 : 0;
 }
 
+static void tray_set_tip(HWND hwnd, const char *tip)
+{
+    NOTIFYICONDATAW nid;
+    if (!g_tray_added) return;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_TIP;
+    to_wide(tip, nid.szTip,
+            (int)(sizeof(nid.szTip) / sizeof(nid.szTip[0])));
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
 static void tray_remove(HWND hwnd)
 {
     NOTIFYICONDATAW nid;
@@ -589,11 +616,46 @@ static void tray_remove(HWND hwnd)
     g_tray_added = 0;
 }
 
-/* 把 (x, y) 为左上角、宽 w 高 h 的窗口钳制在当前工作区内，避免拖出屏幕找不回来 */
+/* 主显示器工作区；系统调用失败时退回整个屏幕，避免 RECT 未初始化 */
+static void primary_workarea(RECT *wa)
+{
+    if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, wa, 0))
+    {
+        wa->left = 0;
+        wa->top = 0;
+        wa->right = GetSystemMetrics(SM_CXSCREEN);
+        wa->bottom = GetSystemMetrics(SM_CYSCREEN);
+    }
+}
+
+/* 取离指定矩形最近那块显示器的工作区（支持多显示器） */
+static void workarea_for_rect(const RECT *ref, RECT *wa)
+{
+    HMONITOR mon = MonitorFromRect(ref, MONITOR_DEFAULTTONEAREST);
+    if (mon != NULL)
+    {
+        MONITORINFO mi;
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoA(mon, &mi))
+        {
+            *wa = mi.rcWork;
+            return;
+        }
+    }
+    primary_workarea(wa);
+}
+
+/* 把 (x, y) 为左上角、宽 w 高 h 的窗口钳制在所在显示器的工作区内 */
 static void clamp_to_workarea(int *x, int *y, int w, int h)
 {
-    RECT wa;
-    if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0)) return;
+    RECT ref, wa;
+    if (w < 0) w = 0;
+    if (h < 0) h = 0;
+    ref.left = *x;
+    ref.top = *y;
+    ref.right = *x + w;
+    ref.bottom = *y + h;
+    workarea_for_rect(&ref, &wa);
     if (*x + w > wa.right) *x = wa.right - w;
     if (*x < wa.left) *x = wa.left;
     if (*y + h > wa.bottom) *y = wa.bottom - h;
@@ -617,11 +679,18 @@ static void keep_window_on_screen(HWND hwnd)
 
 static void center_window(HWND hwnd)
 {
-    RECT wa;
+    RECT wr, wa;
     int w = GRID_W * g_cell;
     int h = GRID_H * g_cell;
     int x, y;
-    SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0);
+    if (!GetWindowRect(hwnd, &wr))
+    {
+        wr.left = 0;
+        wr.top = 0;
+        wr.right = w;
+        wr.bottom = h;
+    }
+    workarea_for_rect(&wr, &wa);
     x = wa.left + (wa.right - wa.left - w) / 2;
     y = wa.top + (wa.bottom - wa.top - h) / 2;
     clamp_to_workarea(&x, &y, w, h);
@@ -649,8 +718,15 @@ static void set_scale(HWND hwnd, int cell)
     int w = GRID_W * cell;
     int h = GRID_H * cell;
     int x, y;
+    if (g_cell == cell) return;
     g_cell = cell;
-    GetWindowRect(hwnd, &r);
+    if (!GetWindowRect(hwnd, &r))
+    {
+        r.left = 0;
+        r.top = 0;
+        r.right = GRID_W * cell;
+        r.bottom = GRID_H * cell;
+    }
     x = r.left;
     y = r.top;
     clamp_to_workarea(&x, &y, w, h);
@@ -685,6 +761,7 @@ static void show_menu(HWND hwnd)
     int cmd;
 
     m = CreatePopupMenu();
+    if (m == NULL) return;
     append_menu_utf8(m, MF_STRING | (g_cell == 6 ? MF_CHECKED : 0),
                      IDM_SMALL, "小号");
     append_menu_utf8(m, MF_STRING | (g_cell == 8 ? MF_CHECKED : 0),
@@ -705,7 +782,8 @@ static void show_menu(HWND hwnd)
                          pt.x, pt.y, 0, hwnd, NULL);
     DestroyMenu(m);
     if (cmd) do_command(hwnd, cmd);
-    PostMessageA(hwnd, WM_NULL, 0, 0);
+    if (IsWindow(hwnd))
+        PostMessageA(hwnd, WM_NULL, 0, 0);
 }
 
 static LRESULT CALLBACK kb_proc(int nCode, WPARAM wParam, LPARAM lParam)
@@ -714,7 +792,7 @@ static LRESULT CALLBACK kb_proc(int nCode, WPARAM wParam, LPARAM lParam)
         (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN))
     {
         KBDLLHOOKSTRUCT *k = (KBDLLHOOKSTRUCT *)lParam;
-        if (g_hwnd)
+        if (g_hwnd != NULL && IsWindow(g_hwnd))
             PostMessageA(g_hwnd, WM_KEY_HOOK, (WPARAM)k->vkCode, 0);
     }
     return CallNextHookEx(g_kb_hook, nCode, wParam, lParam);
@@ -725,12 +803,17 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     if (g_taskbar_created != 0 && msg == g_taskbar_created)
     {
         /* 资源管理器重启后重新加回托盘图标 */
+        g_tray_added = 0;
         tray_add(hwnd);
+        if (g_kb_hook == NULL)
+            tray_set_tip(hwnd, "KeyCat（键盘监听不可用）");
         return 0;
     }
 
     switch (msg)
     {
+    case WM_ERASEBKGND:
+        return 1;
     case WM_PAINT:
     {
         PAINTSTRUCT ps;
@@ -754,6 +837,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             InvalidateRect(hwnd, NULL, FALSE);
         return 0;
     }
+    case WM_MOUSEACTIVATE:
+        /* 点小猫拖动时不要抢走当前程序焦点 */
+        return MA_NOACTIVATE;
     case WM_KEY_HOOK:
     {
         ULONGLONG now = GetTickCount64();
@@ -779,13 +865,16 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (g_dragging)
         {
             POINT pt;
+            RECT cur;
             int nx, ny;
             GetCursorPos(&pt);
             nx = g_drag_rect.left + (pt.x - g_drag_cursor.x);
             ny = g_drag_rect.top + (pt.y - g_drag_cursor.y);
             clamp_to_workarea(&nx, &ny, GRID_W * g_cell, GRID_H * g_cell);
-            SetWindowPos(hwnd, NULL, nx, ny, 0, 0,
-                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            GetWindowRect(hwnd, &cur);
+            if (cur.left != nx || cur.top != ny)
+                SetWindowPos(hwnd, NULL, nx, ny, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
         return 0;
     case WM_LBUTTONUP:
@@ -892,19 +981,25 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev,
     wc.lpszClassName = "KeyCatWnd";
     if (!RegisterClassExA(&wc))
     {
-        if (mutex) CloseHandle(mutex);
+        if (g_tray_icon) { DestroyIcon(g_tray_icon); g_tray_icon = NULL; }
+        if (mutex)
+        {
+            ReleaseMutex(mutex);
+            CloseHandle(mutex);
+        }
         return 1;
     }
 
     g_taskbar_created = RegisterWindowMessageA("TaskbarCreated");
 
-    SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0);
+    primary_workarea(&wa);
     w = GRID_W * g_cell;
     h = GRID_H * g_cell;
     x = wa.right - w - 40;
     if (x < wa.left) x = wa.left;
     y = wa.bottom - h - 30;
     if (y < wa.top) y = wa.top;
+    clamp_to_workarea(&x, &y, w, h);
 
     ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW |
          (g_topmost ? WS_EX_TOPMOST : 0);
@@ -913,7 +1008,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev,
                              NULL, NULL, hInst, NULL);
     if (!g_hwnd)
     {
-        if (mutex) CloseHandle(mutex);
+        if (g_tray_icon) { DestroyIcon(g_tray_icon); g_tray_icon = NULL; }
+        UnregisterClassA("KeyCatWnd", hInst);
+        if (mutex)
+        {
+            ReleaseMutex(mutex);
+            CloseHandle(mutex);
+        }
         return 1;
     }
 
@@ -925,6 +1026,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev,
 
     g_kb_hook = SetWindowsHookExA(WH_KEYBOARD_LL, kb_proc, hInst, 0);
     tray_add(g_hwnd);
+    if (g_kb_hook == NULL)
+        tray_set_tip(g_hwnd, "KeyCat（键盘监听不可用）");
 
     ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
     UpdateWindow(g_hwnd);
